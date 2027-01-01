@@ -386,6 +386,45 @@ namespace MajdataPlay.FFmpeg.Internal
             }
         }
 
+        /// <summary>Whether an offline render has a free slot before gameplay advances.</summary>
+        public bool HasFreeFrame
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    if (!_accepting || _finished || _error != null || _cancel.IsCancellationRequested)
+                        return false;
+                    foreach (var frame in _frames)
+                    {
+                        if (frame._state == BufferState.Free)
+                            return true;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>Waits for the encoding worker to release a slot after GPU readbacks are delivered.</summary>
+        public void WaitForFreeFrame()
+        {
+            lock (_gate)
+            {
+                while (_accepting && !_finished && _error == null && !_cancel.IsCancellationRequested)
+                {
+                    foreach (var frame in _frames)
+                    {
+                        if (frame._state == BufferState.Free)
+                            return;
+                    }
+                    Monitor.Wait(_gate);
+                }
+                if (_error != null)
+                    throw _error;
+                throw new InvalidOperationException("The camera encoder stopped while waiting for an offline frame buffer.");
+            }
+        }
+
         /// <summary>Returns a GPU reservation or makes its pixels available to the encoder.</summary>
         /// <param name="frame">The buffer previously returned by TryReserve.</param>
         /// <param name="hasPixels">Whether the GPU readback succeeded.</param>
@@ -509,6 +548,7 @@ namespace MajdataPlay.FFmpeg.Internal
                             lock (_gate)
                             {
                                 frame._state = BufferState.Free;
+                                Monitor.PulseAll(_gate);
                             }
                         }
                     }
@@ -539,6 +579,7 @@ namespace MajdataPlay.FFmpeg.Internal
 #endif
                     _finished = true;
                     _accepting = false;
+                    Monitor.PulseAll(_gate);
                 }
                 _cancel.Dispose();
                 if (_error is OperationCanceledException)

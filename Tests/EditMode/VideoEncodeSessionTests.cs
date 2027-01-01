@@ -192,6 +192,39 @@ namespace MajdataPlay.Tests.Plugins.FFmpeg
             Assert.That(frames, Is.EqualTo(2));
         }
 
+        /// <summary>Offline backpressure waits for the encoder instead of dropping a full-pool render.</summary>
+        [UnityTest]
+        public IEnumerator OfflineBackpressure_WaitsForAReusableFrame()
+        {
+            var path = FFmpegTestMedia.PathIn(_directory, "backpressure.mkv");
+            var session = new VideoEncodeSession(path, Options(), 1, CancellationToken.None);
+            var watch = Stopwatch.StartNew();
+            while (!session.Ready.IsCompleted && watch.Elapsed < WaitLimit)
+                yield return null;
+
+            Assert.That(session.Ready.Status, Is.EqualTo(TaskStatus.RanToCompletion));
+            var first = session.TryReserve(0, false)!;
+            Assert.That(session.HasFreeFrame, Is.False);
+            Assert.That(session.TryReserve(1, false), Is.Null);
+            session.CompleteReadback(first, true);
+            var available = Task.Run(() => session.WaitForFreeFrame());
+            watch.Restart();
+            while (!available.IsCompleted && watch.Elapsed < WaitLimit)
+                yield return null;
+            Assert.That(available.Status, Is.EqualTo(TaskStatus.RanToCompletion));
+            Assert.That(session.HasFreeFrame, Is.True);
+            var second = session.TryReserve(1, false)!;
+            Assert.That(second, Is.Not.Null);
+            session.CompleteReadback(second, true);
+            session.Stop();
+            watch.Restart();
+            while (!session.Completion.IsCompleted && watch.Elapsed < WaitLimit)
+                yield return null;
+
+            Assert.That(session.Completion.Status, Is.EqualTo(TaskStatus.RanToCompletion));
+            Assert.That(session.EncodedFrames, Is.EqualTo(2));
+        }
+
         /// <summary>Checks that a capture failure stops the session and faults its completion.</summary>
         /// <returns>The test coroutine.</returns>
         [UnityTest]

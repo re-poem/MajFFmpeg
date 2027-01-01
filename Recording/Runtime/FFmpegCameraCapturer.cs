@@ -43,8 +43,9 @@ namespace MajdataPlay.FFmpeg
         /// <summary>Timestamps every accepted render with the next frame number, producing one frame period per render.</summary>
         /// <remarks>
         /// Use this for offline rendering that advances the application by a fixed step per rendered frame, such as
-        /// <c>Time.captureFramerate</c>. Recording pace becomes irrelevant and no render is skipped for arriving early;
-        /// a render that finds every capture buffer busy reuses the next free timestamp instead of leaving a gap.
+        /// <c>Time.captureFramerate</c>. Recording pace becomes irrelevant and no render is skipped for arriving early.
+        /// Before the next frame advances, the capturer waits for a capture buffer; a render that still finds every buffer
+        /// busy fails the recording instead of silently dropping a frame.
         /// </remarks>
         RenderFrame
     }
@@ -257,7 +258,7 @@ namespace MajdataPlay.FFmpeg
         /// <summary>Gets the number of frame-rate intervals in which the camera rendered no frame, because it rendered slower than <see cref="FrameRate"/>.</summary>
         public long SourceGapFrames => _timeline.SourceGapFrames;
         /// <summary>Gets renders discarded because the capture slots or native surface pool were full.</summary>
-        /// <remarks>A nonzero value during steady rendering means <see cref="BufferedFrameLimit"/> is too small or the encoder is too slow.</remarks>
+        /// <remarks>A nonzero value during steady real-time rendering means <see cref="BufferedFrameLimit"/> is too small or the encoder is too slow. Under <see cref="CameraCaptureClock.RenderFrame"/> the capturer waits for a slot before advancing, so an overflow reports a capture failure.</remarks>
         public long BufferOverflowFrames => _bufferOverflowFrames + (_session?.SurfaceOverflows ?? 0);
         /// <summary>Gets elapsed recording time in seconds, excluding initialization, recording pauses, and finalization.</summary>
         public double TimeSeconds => _clock.Elapsed.TotalSeconds;
@@ -534,6 +535,32 @@ namespace MajdataPlay.FFmpeg
                 StopRecording();
             }
 
+            // Execute before gameplay Update (execution order -32000). Offline simulation must
+            // not advance to a render that has nowhere to go. GPU callbacks require the Unity
+            // thread, so finish pending readbacks before blocking on the encoder worker.
+            if (IsRecording && _captureClock == CameraCaptureClock.RenderFrame && _resources != null && !UsesMetalInput)
+            {
+                try
+                {
+                    if (!_session.HasFreeFrame && _session.CanAcceptFrames)
+                    {
+                        if (_resources.HasPendingReadbacks)
+                        {
+                            AsyncGPUReadback.WaitAllRequests();
+                            if (_resources.HasPendingReadbacks)
+                                throw new InvalidOperationException("GPU readback callbacks did not complete while waiting for an offline capture slot.");
+                        }
+                        _session.WaitForFreeFrame();
+                    }
+                }
+                catch (Exception error)
+                {
+                    _session.Fail(error);
+                    StopRecording();
+                    ReportError(error);
+                }
+            }
+
             if (_session.Finished)
             {
                 ReportCompletion();
@@ -664,9 +691,14 @@ namespace MajdataPlay.FFmpeg
             var frame = _session.TryReserve(frameIndex, flip);
             if (frame == null)
             {
-                // The render has no buffer. Under the render-frame clock the timestamp stays unused, so the following render
-                // continues the sequence instead of leaving a hole that would stretch the video away from its audio.
                 _bufferOverflowFrames++;
+                if (_captureClock == CameraCaptureClock.RenderFrame && _session.CanAcceptFrames)
+                {
+                    var error = new IOException("Offline camera capture ran out of buffers after gameplay advanced.");
+                    _session.Fail(error);
+                    StopRecording();
+                    ReportError(error);
+                }
                 return;
             }
 
@@ -777,6 +809,8 @@ namespace MajdataPlay.FFmpeg
             private readonly TextureFormat _readbackFormat;
             /// <summary>Counts outstanding GPU readbacks that must finish before texture destruction.</summary>
             private int _pending;
+            /// <summary>Whether a GPU request must complete before an encoding slot can be released.</summary>
+            public bool HasPendingReadbacks => _pending > 0;
             /// <summary>Requests texture destruction as soon as pending readbacks finish.</summary>
             private bool _closing;
             /// <summary>Prevents duplicate native texture and command buffer destruction.</summary>

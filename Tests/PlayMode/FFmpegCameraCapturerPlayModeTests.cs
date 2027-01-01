@@ -265,6 +265,37 @@ namespace MajdataPlay.Tests.Plugins.FFmpeg
             Assert.That(stopped, Is.EqualTo(1));
         }
 
+        /// <summary>Checks that the render-frame clock waits for capture buffers so offline renders cannot be dropped.</summary>
+        /// <returns>The test coroutine.</returns>
+        [UnityTest]
+        public IEnumerator RenderFrameClock_WaitsForBufferInsteadOfDropping()
+        {
+            var capturer = CreateCapturer(true, out var camera);
+            capturer.CaptureClock = CameraCaptureClock.RenderFrame;
+            capturer.BufferedFrameLimit = 1;
+            var path = FFmpegTestMedia.PathIn(_directory, "render-frame.mkv");
+
+            var start = capturer.StartRecordingAsync(path);
+            yield return PlayModeWait.Until(() => start.IsCompleted);
+            Assert.That(start.Status, Is.EqualTo(TaskStatus.RanToCompletion));
+
+            const int frames = 32;
+            for (var i = 0; i < frames; i++)
+            {
+                camera.Render();
+                yield return null;
+            }
+
+            var stop = capturer.StopRecordingAsync();
+            yield return PlayModeWait.Until(() => stop.IsCompleted);
+
+            Assert.That(stop.Status, Is.EqualTo(TaskStatus.RanToCompletion));
+            Assert.That(capturer.BufferOverflowFrames, Is.EqualTo(0));
+            Assert.That(capturer.CapturedFrames, Is.EqualTo(frames));
+            Assert.That(capturer.EncodedFrames, Is.EqualTo(frames));
+            Assert.That(CountFrames(path, out _), Is.EqualTo(frames));
+        }
+
         /// <summary>Checks that declining GPU conversion records RGBA readbacks through the CPU converter.</summary>
         /// <returns>The test coroutine.</returns>
         [UnityTest]
